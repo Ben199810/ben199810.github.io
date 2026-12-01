@@ -1,22 +1,26 @@
 ---
-title: "Elastic Data Streams 自動化管理 Index 的生命週期"
+title: "使用 Elastic Data Streams 自動化管理 Index 生命週期"
 date: 2026-01-21T11:45:37+08:00
 draft: false
 tags: ["elastic"]
-description: ""
+description: "透過 Elastic Data Streams 與 ILM 策略，自動化滾動與清理日誌資料，解決磁碟空間不足的問題。"
 ---
 
-## 前言🔖
+## 前言 🔖
 
-最近有幫公司重新建立一套 Elastic 的 Log 系統，之前的團隊依賴 VM 內部的排程任務來做 Index 的刪除與管理，這樣的方式雖然能達到目的，但卻不夠彈性且容易出錯。後來發現 Elastic 官方提供的 Data Streams 功能，可以自動化管理 Index 的生命週期，讓我們能更輕鬆地維護 Log 系統。
+Elasticsearch 是一套強大的搜尋與分析引擎，廣泛應用於日誌管理與資料分析等場景。然而，隨著系統運行時間拉長，我們經常會遇到 VM 磁碟空間不足的問題，因此必須妥善規劃日誌的保留週期與清理機制。
 
-## Data Streams 簡介📃
+常見的做法有兩種：一是在 VM 上設定排程任務（Cron Job），定期手動刪除過期的 Index；二是直接利用 Elasticsearch 內建的 Data Streams 功能，自動化管理資料的生命週期。本篇文章將介紹如何透過後者來優雅地管理日誌資料。
 
-Data Streams 是 Elastic Stack 中的一個功能，主要用於處理時間序列資料，如日誌、指標等。它允許我們將資料自動分割成多個 Index，並根據設定的生命週期策略自動管理這些 Index 的刪除和轉換。下面會開始介紹如何使用 Data Streams 來自動化管理 Index 的生命週期。
+## Data Streams 簡介 📃
 
-## 建立 Lifecycle Policy🛠️
+Data Streams 是 Elasticsearch 中專為「只能附加（Append-only）」的時間序列資料（如日誌、事件、指標）所設計的功能。它能將持續寫入的資料自動切分到多個底層 Index（Backing Indices）中，並對外提供單一的資源名稱供讀寫使用。搭配生命週期策略，系統就能自動執行滾動（Rollover）與刪除舊資料，大幅降低維運負擔。
 
-第一步，我們需要建立一個 Index Lifecycle Management (ILM) 策略，來定義 Index 的生命週期。以下是一個範例策略，設定 Index 在 30 天後刪除：
+接下來，我們將透過四個步驟完成設定。
+
+## 步驟一：建立 Lifecycle Policy 🛠️
+
+首先，我們需要建立一個 Index Lifecycle Management (ILM) 策略，用來定義資料何時該切分新檔、何時該刪除。以下範例設定當單一主分片（Primary Shard）達到 50GB 或建立滿 7 天時自動滾動，並在資料滿 30 天後自動刪除：
 
 ```json
 PUT _ilm/policy/my-lifecycle-policy
@@ -26,7 +30,7 @@ PUT _ilm/policy/my-lifecycle-policy
       "hot": {
         "actions": {
           "rollover": {
-            "max_size": "50gb",
+            "max_primary_shard_size": "50gb",
             "max_age": "7d"
           }
         }
@@ -40,19 +44,21 @@ PUT _ilm/policy/my-lifecycle-policy
     }
   }
 }
+
 ```
 
-如果公司內部有建立 Elastic 的 API Domain，可以透過 API Domain 來執行上述的指令。例如：
+如果公司內部有設定 Elasticsearch 的 API Domain，也可以直接透過 curl 指令呼叫 API 建立：
 
 ```bash
-curl -X PUT "https://your-api-domain/_ilm/policy/my-lifecycle-policy" -H 'Content-Type: application/json' -d'
-{
+curl -X PUT "https://your-api-domain/_ilm/policy/my-lifecycle-policy" \
+  -H 'Content-Type: application/json' \
+  -d '{
   "policy": {
     "phases": {
       "hot": {
         "actions": {
           "rollover": {
-            "max_size": "50gb",
+            "max_primary_shard_size": "50gb",
             "max_age": "7d"
           }
         }
@@ -66,19 +72,20 @@ curl -X PUT "https://your-api-domain/_ilm/policy/my-lifecycle-policy" -H 'Conten
     }
   }
 }'
+
 ```
 
-## 建立 Component Template🔧
+## 步驟二：建立 Component Template 🔧
 
-接下來，我們需要建立一個 Component Template，來定義 Data Stream 的 Mapping 和 Settings。以下是一個範例：
+接著，我們需要建立 Component Template 來定義 Index 的設定（Settings）與欄位映射（Mappings）。將兩者拆開建立的好處是未來可以重複套用到不同的 Template 中：
 
 ```json
 PUT _component_template/my-logs-settings
 {
   "template": {
     "settings": {
-      "index.lifecycle.name": "my-lifecycle-policy", // 指定 ILM 策略，自動管理滾動與刪除
-      "index.codec": "best_compression"
+      "index.lifecycle.name": "my-lifecycle-policy", // 綁定剛剛建立的 ILM 策略
+      "index.codec": "best_compression"             // 啟用高壓縮比以節省磁碟空間
     }
   }
 }
@@ -88,51 +95,53 @@ PUT _component_template/my-logs-mappings
   "template": {
     "mappings": {
       "properties": {
-        "@timestamp": { "type": "date" }, // Data Stream 必須包含 @timestamp 欄位
+        "@timestamp": { "type": "date" }, // Data Stream 強制要求必須包含 @timestamp 欄位
         "message": { "type": "text" }
       }
     }
   }
 }
+
 ```
 
-## 建立 Index Template📂
+## 步驟三：建立 Index Template 📂
 
-接著，我們需要建立一個 Index Template，來將 Component Template 套用到 Data Stream 上。以下是一個範例：
+完成組件後，我們建立一個 Index Template，將剛才的設定組合起來並啟用 Data Stream 功能：
 
 ```json
 PUT _index_template/my-logs-template
 {
-  "index_patterns": ["logs-my-app-*"], // 匹配此模式的寫入將自動轉為 Data Stream
-  "data_stream": {},                  // 啟動 Data Stream 功能
-  "composed_of": [ "my-logs-settings", "my-logs-mappings" ], // 組合上面的組件
-  "priority": 500
+  "index_patterns": ["logs-my-app-*"], // 符合此命名模式的寫入請求將自動建立為 Data Stream
+  "data_stream": {},                  // 啟用 Data Stream 功能
+  "composed_of": [ "my-logs-settings", "my-logs-mappings" ],
+  "priority": 500                     // 建議設為大於 200，避免與系統內建範本衝突
 }
+
 ```
 
-建立完成後，可以開啟 Kibana 的 Management 頁面，確認 Index Template 是否正確建立。如下圖所示：
+建立完成後，可以前往 Kibana 的 Index Management 頁面，確認 my-logs-template 是否已正確建立，如下圖所示：
 
 ![Index Template 範例](/img/elastic/data-streams/template_example.png "Index Template 範例")
 
-### 補充說明⭐️
+### 補充說明 ⭐️
 
-Index Template 使用 composed_of 屬性來組合多個 Component Template，也可以將設定直接寫在 Index Template 裡面。選擇不創建 Component Template 也是可以的。
+composed_of 屬性主要用來模組化管理多個 Component Template。如果結構單純，你也可以省略步驟二，直接將 settings 與 mappings 寫進 Index Template 裡。
 
-## 測試 Data Stream🚀
+## 步驟四：測試與驗證 Data Stream 🚀
 
-當以上的準備工作都完成後，我們就可以開始測試 Data Stream 了。使用任何的 Log Agent 工具（如 Filebeat、Fluentd 等）將日誌資料寫入符合 Index Template 模式的 Index 名稱，例如 logs-my-app-000001。Elastic 會自動將其轉換為 Data Stream，並根據我們設定的 ILM 策略來管理 Index 的生命週期。
+前置作業完成後，就可以開始寫入資料進行測試了。你可以使用任何 Log Agent 工具（如 Filebeat、Fluentd 等），將包含 @timestamp 的日誌寫入符合模式的名稱（例如 logs-my-app-prod）。
 
-下圖是從 Server 收集到的日誌資料，並成功寫入 Data Stream：
+當第一筆資料寫入時，Elasticsearch 會自動建立名為 logs-my-app-prod 的 Data Stream，並開始依據 ILM 策略進行管理。下圖為成功從 Server 收集日誌並寫入 Data Stream 的畫面：
 
 ![Data Stream 日誌寫入範例](/img/elastic/data-streams/logs_index.png "Data Stream 日誌寫入範例")
 
-### 補充說明⭐️
+### 補充說明 ⭐️
 
-透過 Data Streams 管理的 Index，會加上 `.ds-` 前綴來區分一般的 Index。例如，logs-my-app-000001 會變成 .ds-logs-my-app-000001。在 Kibana 頁面上要打開 Include hidden indices 才能看到這些 Index。
+Data Stream 實際儲存資料的底層 Index 預設為隱藏狀態，且命名規則為 .ds-<data-stream>-<yyyy.MM.dd>-<generation>（例如 .ds-logs-my-app-prod-2026.01.21-000001）。若想在 Kibana 的 Index 列表中檢視它們，記得勾選 Include hidden indices 選項。
 
 ## 結語📝
 
-透過 Elastic 的 Data Streams 功能，我們可以輕鬆地自動化管理 Index 的生命週期，減少手動維護的工作量，並提高系統的穩定性和彈性。希望這篇文章能幫助大家更好地理解和使用 Data Streams 來管理日誌資料。
+透過 Elastic 的 Data Streams 搭配 ILM 策略，我們能以極低的維護成本自動化管理日誌的生命週期，不僅解決了磁碟空間爆滿的隱憂，也讓整體系統架構更加穩定。希望這篇文章能幫助你快速上手 Data Streams！
 
 ## 參考文獻📚
 
